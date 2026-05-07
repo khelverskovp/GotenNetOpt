@@ -1,3 +1,5 @@
 *.pkl
 *.pt
 *.torch
+.DS_Store
+**/.DS_Store
