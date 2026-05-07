@@ -1,22 +1,19 @@
-from gotenNet import GotenNetConfig  # updated
+from gotenNet import GotenNetConfig  
 
-# -----------------------
-# RPA Fine-tune Config
-# -----------------------
 FINETUNE_CFG = {
     # Source (IPA) checkpoint to start from
-    "source_checkpoint":     "runs/exp_48/checkpoints/best.ckpt", #CHANGE
+    "source_checkpoint":     "./runs/exp_1/checkpoints/best.ckpt",
     # RPA data
-    #"dataset_path":         "/work3/khepe/data/dataset_rpa.pckl", #CHANGE
-    "dataset_path":          "/work3/khepe/data/dataset_cutoff_rpa.pckl",
-    "data_df_path":          "/work3/khepe/data/data.pckl",
+    #"dataset_path":         "data/dataset_rpa.pckl", # voronoi graph dataset
+    "dataset_path":          "data/dataset_cutoff_rpa.pckl", # cutoff graph dataset
+    "data_df_path":          "data/data.pckl",
     "train_frac":            0.8,
     "val_frac":              0.1,
     "batch_size":            32,
     "num_workers":           0,
     "train_seed":            0,
     "split_seed":            0,
-    # Fine-tune usually benefits from a lower LR
+    # Fine-tune
     "lr":                    1e-5,
     "min_lr":                1e-9,
     "weight_decay":          0.01,
@@ -25,20 +22,18 @@ FINETUNE_CFG = {
     "patience":              50,
     "spike_factor":          2.0,
     "max_epochs":            1000,
-    "loss_fn":               "mae",   # added — options: mae, mse, sc, inverse_huber
+    "loss_fn":               "mae",
     # Freeze encoder layers for the first N epochs (0 = no freezing)
     "freeze_encoder_epochs": 0,
-    "experiment_number":     51, # 3 #CHANGE
-    "run_name":              "exp_51_RPA",         # change
-    "use_wandb":             True,
-    "wandb_project":         "dialectric",
-    "wandb_entity":          "gnn_experiments",
+    "experiment_number":     2,
+    "run_name":              "exp_2",         
+    "use_wandb":             False,
+    "wandb_project":         "",
+    "wandb_entity":          "",
 }
 
 GotenNet_Model_CFG = GotenNetConfig(
-    dne=1024,
-    ded=1024,
-    dxpd=1024,
+    F=1024,
     num_layers=6,
     num_rbfs=64,
     cutoff=6.0,

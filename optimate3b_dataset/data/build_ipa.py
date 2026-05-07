@@ -15,7 +15,6 @@ OUT = f"{DATA_DIR}/dataset_cutoff_ipa.pckl"
 
 CUTOFF = 6.0  # Angstroms
 
-
 def get_neighbors_cutoff(structure, cutoff=CUTOFF):
     all_neighbors = structure.get_all_neighbors(cutoff, include_index=True)
     src_idx, dst_idx, edg_vec_list = [], [], []

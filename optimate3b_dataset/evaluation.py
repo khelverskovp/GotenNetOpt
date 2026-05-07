@@ -20,9 +20,7 @@ import argparse
 import pickle
 import numpy as np
 
-
 L = 2001  # number of frequency points per spectral component
-
 
 # ---------------------------------------------------------------------------
 # Metrics
@@ -86,7 +84,6 @@ def print_metrics(label: str, preds: np.ndarray, targets: np.ndarray) -> None:
     print(f"  MSE  : {mse_median:.6f}  (median)")
     print(f"  SC   : {mean_sc:.6f}  (mean)")
     print(f"  SC   : {median_sc:.6f}  (median)")
-
 
 # ---------------------------------------------------------------------------
 # Main

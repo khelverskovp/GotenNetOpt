@@ -1,10 +1,9 @@
-# config.py
-from gotenNet import GotenNetConfig
+from gotenNet import GotenNetConfig  
 
 TRAIN_CFG = {
     # data
-    #"dataset_path": "/work3/khepe/data/dataset_ipa.pckl", # voronoi
-    #"dataset_path": "data/dataset_cutoff_ipa.pckl", # cutoff
+    #"dataset_path": "./data/dataset_ipa.pckl", # voronoi graph dataset
+    "dataset_path": "data/dataset_cutoff_ipa.pckl", # cutoff graph dataset
     "data_df_path": "data/data.pckl",
     "train_frac":   0.8,
     "val_frac":     0.1,
@@ -19,7 +18,7 @@ TRAIN_CFG = {
 
     # training
     "max_epochs":           1000,
-    "lr":                   1e-4, 
+    "lr":                   1e-5, 
     "min_lr":               1e-8,
     "weight_decay":         0.01, 
     "gradient_clipping":    10,
@@ -30,37 +29,32 @@ TRAIN_CFG = {
 
     # learning rate scheduler (ReduceLROnPlateau)
     "alpha":                0.9,       # EMA smoothing factor for val loss
-    "patience":             150,        # early stopping patience
+    "patience":             50,        # early stopping patience
 
     # experiment
-    "experiment_number":    40, 
-    "run_name":             "exp40_voro_small_no_vr", 
+    "experiment_number":    1, 
+    "run_name":             "exp1", 
 
     # wandb
-    "use_wandb":            True,
-    "wandb_project":        "dialectric",
-    "wandb_entity":         "gnn_experiments",
+    "use_wandb":            False,
+    "wandb_project":        "",
+    "wandb_entity":         "",
 
     # offset and standardization
     "target_log_transform": False,   # applies log(y + offset) before training
     "target_log_offset": 131,
-    "target_standardize":   True,   # applies (y - mean) / std after optional log step
-
-    # Gaussianization
-    #"use_gaussianization":  True,
+    "target_standardize":   False,   # applies (y - mean) / std after optional log step
 }
 
 GotenNet_Model_CFG = GotenNetConfig(
-    dne=256,
-    ded=256,
-    dxpd=256,
+    F=1024,
     num_layers=6,
     num_rbfs=64,
     cutoff=6.0,
     Lmax=2,
     dropout=0.1,
     num_heads=8,
-    readout_depth = 2,
-    readout_n_hidden = 256,
+    readout_depth = 4,
+    readout_n_hidden = 8192,
     plain_last = True,
 )

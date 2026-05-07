@@ -1,4 +1,3 @@
-# train_rpa_finetune.py
 import os
 import sys
 import signal
@@ -10,19 +9,25 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 import pandas as pd
+
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
+# -----------------------
+# Optional Weights & Biases
+# -----------------------
 try:
     import wandb
     WANDB_AVAILABLE = True
 except ImportError:
     WANDB_AVAILABLE = False
 
-from data.dielectricGraphDataset import DielectricGraphDataset  # updated
-from gotenNet import GotenNet                                    # updated
-from config_RPA import FINETUNE_CFG, GotenNet_Model_CFG
+from data.dielectricGraphDataset import DielectricGraphDataset
+from gotenNet import GotenNet
+from config_IPA import TRAIN_CFG, GotenNet_Model_CFG
 
-
+# -----------------------
+# Utilities
+# -----------------------
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -44,15 +49,122 @@ def get_run_dir(exp_num):
     return run_dir
 
 # -----------------------
-# Loss functions (kept in sync with IPA script)
+# Target transform (not used in paper, but available for experimentation)
+# -----------------------
+class TargetTransform:
+    """
+    Fitted once on training labels, then frozen.
+
+    Steps (applied in order during encode, reversed during decode):
+      1. Offset log:  y → log(y + offset)   if log_transform=True
+      2. Standardize: y → (y - mean) / std   if standardize=True
+    """
+
+    def __init__(self, log_transform: bool = False, standardize: bool = False,
+                 offset: float = 100.0):
+        self.log_transform = log_transform
+        self.standardize   = standardize
+        self.offset        = offset   # fixed, never fitted from data
+        self.mean          = 0.0
+        self.std           = 1.0
+        self._fitted       = False
+
+    # ---- fitting -------------------------------------------------------
+    def fit(self, train_set: Subset) -> "TargetTransform":
+        """
+        Compute mean/std from training labels only (after optional log step).
+        The offset is fixed and never modified here.
+        """
+        if not self.standardize:
+            self._fitted = True
+            print(
+                f"[TargetTransform] ready — log={self.log_transform} "
+                f"offset={self.offset} | standardize=False"
+            )
+            return self
+
+        all_labels = []
+        for sample in train_set:
+            lbl = sample["label"].float().numpy()
+            all_labels.append(self._apply_log(lbl))
+        stacked   = np.concatenate(all_labels)             # [N_train * L]
+        self.mean = float(stacked.mean())
+        self.std  = float(stacked.std()) or 1.0
+
+        self._fitted = True
+        print(
+            f"[TargetTransform] fitted — log={self.log_transform} "
+            f"offset={self.offset} | standardize=True "
+            f"mean={self.mean:.6f} std={self.std:.6f}"
+        )
+        return self
+
+    # ---- helpers -------------------------------------------------------
+    def _apply_log(self, x: np.ndarray) -> np.ndarray:
+        return np.log(x + self.offset) if self.log_transform else x
+
+    def _undo_log(self, x: np.ndarray) -> np.ndarray:
+        return np.exp(x) - self.offset if self.log_transform else x
+
+    def _apply_log_t(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.log(x + self.offset) if self.log_transform else x
+
+    def _undo_log_t(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.exp(x) - self.offset if self.log_transform else x
+
+    # ---- public API ----------------------------------------------------
+    def encode(self, labels: torch.Tensor) -> torch.Tensor:
+        """Transform raw labels → model target space. [B, L] in/out."""
+        assert self._fitted, "Call fit() before encode()"
+        y = self._apply_log_t(labels)
+        if self.standardize:
+            y = (y - self.mean) / self.std
+        return y
+
+    def decode(self, labels: torch.Tensor) -> torch.Tensor:
+        """Inverse: model output → original label space. [B, L] in/out."""
+        assert self._fitted, "Call fit() before decode()"
+        y = labels
+        if self.standardize:
+            y = y * self.std + self.mean
+        return self._undo_log_t(y)
+
+    # ---- serialisation -------------------------------------------------
+    def state_dict(self) -> dict:
+        return {
+            "log_transform": self.log_transform,
+            "standardize":   self.standardize,
+            "offset":        self.offset,
+            "mean":          self.mean,
+            "std":           self.std,
+            "_fitted":       self._fitted,
+        }
+
+    def load_state_dict(self, d: dict) -> None:
+        self.log_transform = d["log_transform"]
+        self.standardize   = d["standardize"]
+        self.offset        = d["offset"]
+        self.mean          = d["mean"]
+        self.std           = d["std"]
+        self._fitted       = d["_fitted"]
+
+# -----------------------
+# Loss functions (only MAE is used in paper, but others available for experimentation)
 # -----------------------
 def sc_loss(pred, target, eps=1e-8):
+    """
+    Loss = mean(1 - SC_i), where SC_i = 1 - trapz(|pred-target|) / trapz(|target|)
+    Minimising this loss is equivalent to maximising mean SC.
+    pred, target: [B, L]
+    """
     abs_diff = (pred - target).abs()
     abs_targ = target.abs()
-    trapz_diff = ((abs_diff[:, :-1] + abs_diff[:, 1:]) / 2).sum(dim=-1)
-    trapz_targ = ((abs_targ[:, :-1] + abs_targ[:, 1:]) / 2).sum(dim=-1)
-    sc = 1.0 - trapz_diff / (trapz_targ + eps)
-    return (1.0 - sc).mean()
+
+    trapz_diff = ((abs_diff[:, :-1] + abs_diff[:, 1:]) / 2).sum(dim=-1)  # [B]
+    trapz_targ = ((abs_targ[:, :-1] + abs_targ[:, 1:]) / 2).sum(dim=-1)  # [B]
+
+    sc = 1.0 - trapz_diff / (trapz_targ + eps)  
+    return (1.0 - sc).mean()                     
 
 def inverse_huber_loss(pred, target, percentile=0.2):
     r = (pred - target).abs()
@@ -78,9 +190,13 @@ def get_loss_fn(cfg):
     return lambda pred, target: _LOSS_REGISTRY[key](pred, target, cfg)
 
 # -----------------------
-# Formula-based splits
+# Formula-based splits (reproducing the OptiMate3B splits ensuring all polymorphs of a formula are in the same split)
 # -----------------------
 def formula_split(raw_data, data_df, train_frac=0.8, val_frac=0.1, seed=0):
+    """
+    Split dataset indices by unique chemical formula so that all polymorphs
+    of a given composition end up in the same split. 
+    """
     unique_formulas = np.unique(data_df.formula.values)
     np.random.seed(seed)
     np.random.shuffle(unique_formulas)
@@ -89,6 +205,7 @@ def formula_split(raw_data, data_df, train_frac=0.8, val_frac=0.1, seed=0):
     val_form   = set(unique_formulas[int(n * train_frac):int(n * (train_frac + val_frac))])
     test_form  = set(unique_formulas[int(n * (train_frac + val_frac)):])
 
+    # build a fast mat_id -> formula lookup
     mat_id_to_formula = dict(zip(data_df["mat_id"].values, data_df["formula"].values))
 
     train_idx, val_idx, test_idx = [], [], []
@@ -108,7 +225,7 @@ def formula_split(raw_data, data_df, train_frac=0.8, val_frac=0.1, seed=0):
     return train_idx, val_idx, test_idx
 
 # -----------------------
-# Dataloader helpers (updated to match IPA collate)
+# Dataloader helpers
 # -----------------------
 def collate_graphs(batch):
     """
@@ -148,32 +265,18 @@ def move_to_device(batch, device):
     return {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
 # -----------------------
-# Freeze / unfreeze helpers
+# Training / Eval
 # -----------------------
-def freeze_encoder(model):
-    for name, param in model.named_parameters():
-        if "readout" not in name:
-            param.requires_grad = False
-    frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
-    total  = sum(p.numel() for p in model.parameters())
-    print(f"  Encoder frozen: {frozen:,} / {total:,} params frozen.")
-
-def unfreeze_all(model):
-    for param in model.parameters():
-        param.requires_grad = True
-    print("  All parameters unfrozen — full fine-tune active.")
-
-# -----------------------
-# Train / Eval (updated to accept loss_fn)
-# -----------------------
-def train(model, loader, optimizer, device, epoch, cfg, use_wandb, loss_fn):
+def train(model, loader, optimizer, device, epoch, cfg, use_wandb, loss_fn, transform):
     model.train()
     total_loss = 0.0
     for batch in loader:
         batch = move_to_device(batch, device)
         optimizer.zero_grad()
         out, eps_imag, eps_real = model(batch)
-        loss = loss_fn(out, batch["labels"])
+        # encode raw labels into transform space before computing loss
+        targets = transform.encode(batch["labels"])
+        loss = loss_fn(out, targets)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=cfg["gradient_clipping"])
         optimizer.step()
@@ -182,14 +285,16 @@ def train(model, loader, optimizer, device, epoch, cfg, use_wandb, loss_fn):
             wandb.log({"batch_loss": loss.item(), "epoch": epoch})
     return total_loss / len(loader)
 
-def evaluate(model, loader, device, loss_fn):
+
+def evaluate(model, loader, device, loss_fn, transform):
     model.eval()
     total_loss = 0.0
     with torch.no_grad():
         for batch in loader:
             batch = move_to_device(batch, device)
             out, eps_imag, eps_real = model(batch)
-            total_loss += loss_fn(out, batch["labels"]).item()
+            targets = transform.encode(batch["labels"])
+            total_loss += loss_fn(out, targets).item()
     return total_loss / len(loader)
 
 # -----------------------
@@ -220,8 +325,8 @@ def save_checkpoint(run_dir, state, is_best=False, tag="last"):
     torch.save(state, ckpt_path)
     if is_best:
         torch.save(state, os.path.join(run_dir, "checkpoints", "best.ckpt"))
-    del state                    # updated: explicit free
-    torch.cuda.empty_cache()     # updated
+    del state  
+    torch.cuda.empty_cache()
     return ckpt_path
 
 def try_load_checkpoint(run_dir, tag="last"):
@@ -234,25 +339,29 @@ def try_load_checkpoint(run_dir, tag="last"):
 # Main
 # -----------------------
 def main():
-    cfg = FINETUNE_CFG
+    cfg = TRAIN_CFG
+
     use_wandb = cfg.get("use_wandb", True) and WANDB_AVAILABLE
 
     exp_num = cfg["experiment_number"]
     run_dir = get_run_dir(exp_num)
 
+    # -----------------------
+    # W&B init (with resume)
+    # -----------------------
     if use_wandb:
         wandb_id_path = os.path.join(run_dir, "wandb_run_id.txt")
         wandb_id = None
         if os.path.isfile(wandb_id_path):
             with open(wandb_id_path) as f:
                 wandb_id = f.read().strip()
+
         wandb.init(
             project=cfg.get("wandb_project", "dielectric"),
             entity=cfg.get("wandb_entity", None),
-            name=cfg.get("run_name", "rpa-finetune"),
+            name=cfg.get("run_name", "gotennet-ipa"),
             resume="allow",
             id=wandb_id,
-            config=cfg,
         )
         if wandb_id is None and wandb.run is not None:
             with open(wandb_id_path, "w") as f:
@@ -272,15 +381,16 @@ def main():
     # -----------------------
     with open(cfg["dataset_path"], "rb") as f:
         raw_data = pickle.load(f)
+
     dataset = DielectricGraphDataset(raw_data)
-    print(f"RPA dataset loaded: {len(dataset)} samples")
+    print(f"Dataset loaded: {len(dataset)} samples")
 
     data_df = pd.read_pickle(cfg["data_df_path"])
     data_df = data_df.reset_index()
     print(f"Loaded data_df: {len(data_df)} materials")
 
     # -----------------------
-    # Splits
+    # Splits (formula-based, reproducible)
     # -----------------------
     splits_path = os.path.join(run_dir, "splits.pkl")
     splits = None
@@ -289,7 +399,10 @@ def main():
         with open(splits_path, "rb") as f:
             splits = pickle.load(f)
         if int(splits.get("split_seed", -1)) != split_seed:
-            print(f"[INFO] Split seed mismatch — regenerating splits.")
+            print(
+                f"[INFO] Existing splits used split_seed={splits.get('split_seed')}, "
+                f"cfg has split_seed={split_seed}. Regenerating."
+            )
             splits = None
 
     if splits is None:
@@ -301,89 +414,107 @@ def main():
         )
         with open(splits_path, "wb") as f:
             pickle.dump({
-                "train": train_indices, "val": val_indices,
-                "test": test_indices, "split_seed": split_seed,
+                "train":      train_indices,
+                "val":        val_indices,
+                "test":       test_indices,
+                "split_seed": split_seed,
             }, f)
-        print(f"Created RPA splits: train={len(train_indices)}, val={len(val_indices)}, test={len(test_indices)}")
+        print(
+            f"Created splits: train={len(train_indices)}, "
+            f"val={len(val_indices)}, test={len(test_indices)} (seed={split_seed})"
+        )
     else:
         train_indices = splits["train"]
         val_indices   = splits["val"]
         test_indices  = splits["test"]
-        print(f"Loaded existing RPA splits: train={len(train_indices)}, val={len(val_indices)}, test={len(test_indices)}")
+        print(
+            f"Loaded existing splits: train={len(train_indices)}, "
+            f"val={len(val_indices)}, test={len(test_indices)}"
+        )
 
-    train_loader = DataLoader(Subset(dataset, train_indices), batch_size=cfg["batch_size"],
-                              shuffle=True,  collate_fn=collate_graphs, drop_last=True)
-    val_loader   = DataLoader(Subset(dataset, val_indices),   batch_size=cfg["batch_size"],
-                              shuffle=False, collate_fn=collate_graphs, drop_last=True)
-    test_loader  = DataLoader(Subset(dataset, test_indices),  batch_size=cfg["batch_size"],
-                              shuffle=False, collate_fn=collate_graphs, drop_last=False)
+    train_set = Subset(dataset, train_indices)
+    val_set   = Subset(dataset, val_indices)
+    test_set  = Subset(dataset, test_indices)
 
-    # -----------------------
-    # Model — load IPA weights
-    # -----------------------
-    model = GotenNet(GotenNet_Model_CFG).to(device)
-    loss_fn = get_loss_fn(cfg)
-    print(f"Loss function: {cfg.get('loss_fn', 'mae')}")
-
-    rpa_ckpt = try_load_checkpoint(run_dir, tag="last")
-
-    if rpa_ckpt is not None:
-        model.load_state_dict(rpa_ckpt["model_state"])
-        start_epoch       = rpa_ckpt["epoch"] + 1
-        best_val_loss     = rpa_ckpt["best_val_loss"]
-        patience_counter  = rpa_ckpt["patience_counter"]
-        smoothed_val_loss = rpa_ckpt["smoothed_val_loss"]
-        train_losses      = rpa_ckpt.get("train_losses", [])
-        val_losses        = rpa_ckpt.get("val_losses", [])
-        load_rng_state(rpa_ckpt.get("rng_state"))
-        print(f"Resumed RPA fine-tune from epoch {rpa_ckpt['epoch']} "
-              f"(best_val={best_val_loss:.6f}, patience={patience_counter})")
-    else:
-        source_path = cfg["source_checkpoint"]
-        if not os.path.isfile(source_path):
-            raise FileNotFoundError(
-                f"IPA source checkpoint not found: {source_path}\n"
-                "Set FINETUNE_CFG['source_checkpoint'] to the path of your best IPA .ckpt file."
-            )
-        ipa_ckpt  = torch.load(source_path, map_location="cpu", weights_only=False)
-        ipa_state = ipa_ckpt.get("model_state", ipa_ckpt)
-        missing, unexpected = model.load_state_dict(ipa_state, strict=True)
-        if missing:
-            print(f"  [WARN] Missing keys when loading IPA weights: {missing}")
-        if unexpected:
-            print(f"  [WARN] Unexpected keys when loading IPA weights: {unexpected}")
-        print(f"IPA weights loaded from: {source_path}")
-
-        start_epoch       = 1
-        best_val_loss     = float("inf")
-        patience_counter  = 0
-        smoothed_val_loss = None
-        train_losses, val_losses = [], []
-
-    # -----------------------
-    # Optimiser + scheduler
-    # -----------------------
-    optimizer = torch.optim.AdamW(
-        filter(lambda p: p.requires_grad, model.parameters()),
-        lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.001)
+    train_loader = DataLoader(
+        train_set, batch_size=cfg["batch_size"],
+        shuffle=True,  collate_fn=collate_graphs, drop_last=True,
     )
-    if rpa_ckpt is not None and "optimizer_state" in rpa_ckpt:
-        optimizer.load_state_dict(rpa_ckpt["optimizer_state"])
+    val_loader = DataLoader(
+        val_set, batch_size=cfg["batch_size"],
+        shuffle=False, collate_fn=collate_graphs, drop_last=True,
+    )
+    test_loader = DataLoader(
+        test_set, batch_size=cfg["batch_size"],
+        shuffle=False, collate_fn=collate_graphs, drop_last=False,
+    )
 
+    # -----------------------
+    # Model / optimiser / scheduler
+    # -----------------------
+    model     = GotenNet(GotenNet_Model_CFG).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.01)
+    )
     plateau_scheduler = ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=15,
         threshold=1e-6, threshold_mode="rel",
         cooldown=2, min_lr=cfg["min_lr"],
     )
-    if rpa_ckpt is not None and "scheduler_state" in rpa_ckpt:
-        plateau_scheduler.load_state_dict(rpa_ckpt["scheduler_state"])
 
-    freeze_encoder_epochs = int(cfg.get("freeze_encoder_epochs", 0))
-    if rpa_ckpt is None and freeze_encoder_epochs > 0:
-        freeze_encoder(model)
+    loss_fn = get_loss_fn(cfg)
+    print(f"Loss function: {cfg.get('loss_fn', 'mae')}")
 
     # -----------------------
-    # Paths & signal handler
+    # Target transform (fit once on train set)
+    # -----------------------
+    transform = TargetTransform(
+        log_transform=cfg.get("target_log_transform", False),
+        standardize=cfg.get("target_standardize", False),
+        offset=cfg.get("target_log_offset", 133.0),
+    )
+
+    # -----------------------
+    # Resume if checkpoint exists
+    # -----------------------
+    start_epoch       = 1
+    best_val_loss     = float("inf")
+    patience_counter  = 0
+    smoothed_val_loss = None
+    train_losses, val_losses = [], []
+
+    ckpt = try_load_checkpoint(run_dir, tag="last")
+    if ckpt is not None:
+        model.load_state_dict(ckpt["model_state"])
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        plateau_scheduler.load_state_dict(ckpt["scheduler_state"])
+        start_epoch       = ckpt["epoch"] + 1
+        best_val_loss     = ckpt["best_val_loss"]
+        patience_counter  = ckpt["patience_counter"]
+        smoothed_val_loss = ckpt["smoothed_val_loss"]
+        train_losses      = ckpt.get("train_losses", [])
+        val_losses        = ckpt.get("val_losses", [])
+        load_rng_state(ckpt.get("rng_state"))
+        # restore the previously fitted transform (never refit on resume)
+        if "transform_state" in ckpt:
+            transform.load_state_dict(ckpt["transform_state"])
+            print("[TargetTransform] restored from checkpoint")
+        else:
+            # legacy checkpoint without transform — fit now
+            print("[TargetTransform] no transform in checkpoint, fitting now...")
+            transform.fit(train_set)
+        print(
+            f"Resumed from epoch {ckpt['epoch']} "
+            f"(best_val_loss={best_val_loss:.6f}, patience={patience_counter})"
+        )
+    else:
+        # fresh run: offset scanned over full dataset so val/test NaNs are impossible;
+        # mean/std still computed on train only (no leakage).
+        transform.fit(train_set)
+        print("Starting fresh training run.")
+
+    # -----------------------
+    # Snapshot on interrupt
     # -----------------------
     loss_log_path     = os.path.join(run_dir, "logs", "train_val_losses.pkl")
     test_results_path = os.path.join(run_dir, "logs", "test_results.pkl")
@@ -401,15 +532,14 @@ def main():
             "train_losses":      train_losses,
             "val_losses":        val_losses,
             "rng_state":         rng_state_state_dict(),
+            "transform_state":   transform.state_dict(),   
             "config":            cfg,
-            "splits":            {"train": train_indices, "val": val_indices, "test": test_indices},
-            "ipa_source":        cfg["source_checkpoint"],
         }
 
     def _snapshot_and_exit(signum, frame):
         state = _build_state(max(start_epoch - 1, 1))
         path = save_checkpoint(run_dir, state, is_best=False, tag="emergency")
-        print(f"\nSignal {signum} — emergency checkpoint saved to {path}. Exiting.")
+        print(f"\nSignal {signum} received — emergency checkpoint saved to {path}. Exiting.")
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _snapshot_and_exit)
@@ -424,34 +554,23 @@ def main():
     spike_factor = cfg.get("spike_factor", 2.0)
 
     print("=" * 60)
-    print(f" Fine-tuning on RPA | device={device} | "
-          f"train={len(train_indices)} val={len(val_indices)} test={len(test_indices)}")
-    print(f" freeze_encoder_epochs={freeze_encoder_epochs} | lr={cfg['lr']:.1e}")
-    print(f" loss_fn={cfg.get('loss_fn', 'mae')}")
+    print(f" {'Resuming' if ckpt else 'Starting'} | device={device} | "
+          f"train={len(train_set)} val={len(val_set)} test={len(test_set)}")
     print("=" * 60)
 
     for epoch in range(start_epoch, max_epochs + 1):
+        train_loss = train(model, train_loader, optimizer, device, epoch, cfg, use_wandb, loss_fn, transform)
+        val_loss   = evaluate(model, val_loader, device, loss_fn, transform)
 
-        if freeze_encoder_epochs > 0 and epoch == freeze_encoder_epochs + 1:
-            unfreeze_all(model)
-            optimizer = torch.optim.AdamW(
-                model.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.001)
-            )
-            plateau_scheduler = ReduceLROnPlateau(
-                optimizer, mode="min", factor=0.5, patience=5,
-                threshold=1e-6, threshold_mode="rel",
-                cooldown=2, min_lr=cfg["min_lr"],
-            )
-            print(f"  Epoch {epoch}: encoder unfrozen, optimiser reset.")
-
-        train_loss = train(model, train_loader, optimizer, device, epoch, cfg, use_wandb, loss_fn)
-        val_loss   = evaluate(model, val_loader, device, loss_fn)
-
+        # EMA smoothing
         if smoothed_val_loss is None:
             smoothed_val_loss = val_loss
         else:
             if val_loss > spike_factor * smoothed_val_loss:
-                print(f"  ⚠️  Val spike ignored: {val_loss:.6f} (>{spike_factor}× smoothed {smoothed_val_loss:.6f})")
+                print(
+                    f"  ⚠️  Val loss spike ignored: {val_loss:.6f} "
+                    f"(>{spike_factor}× smoothed {smoothed_val_loss:.6f})"
+                )
                 effective = smoothed_val_loss
             else:
                 effective = val_loss
@@ -460,22 +579,23 @@ def main():
         train_losses.append(train_loss)
         val_losses.append(val_loss)
 
-        frozen_note = " [encoder frozen]" if (epoch <= freeze_encoder_epochs) else ""
         print(
-            f"Epoch {epoch:03d}{frozen_note} | train={train_loss:.6f} | "
+            f"Epoch {epoch:03d} | train={train_loss:.6f} | "
             f"val={val_loss:.6f} | smoothed={smoothed_val_loss:.6f} | "
             f"lr={optimizer.param_groups[0]['lr']:.2e}"
         )
 
         if use_wandb and WANDB_AVAILABLE and wandb.run is not None:
             wandb.log({
-                "epoch": epoch, "train_loss": train_loss,
-                "val_loss": val_loss, "smoothed_val_loss": smoothed_val_loss,
-                "lr": optimizer.param_groups[0]["lr"],
-                "encoder_frozen": int(epoch <= freeze_encoder_epochs),
+                "epoch":             epoch,
+                "train_loss":        train_loss,
+                "val_loss":          val_loss,
+                "smoothed_val_loss": smoothed_val_loss,
+                "lr":                optimizer.param_groups[0]["lr"],
             })
 
         plateau_scheduler.step(smoothed_val_loss)
+
         state   = _build_state(epoch)
         is_best = smoothed_val_loss < best_val_loss
 
@@ -484,7 +604,7 @@ def main():
             patience_counter = 0
             save_checkpoint(run_dir, state, is_best=True, tag="last")
             torch.save(model.state_dict(), best_model_path)
-            print(f"  ✓ New best RPA model (val={best_val_loss:.6f})")
+            print(f"  ✓ New best model saved (val={best_val_loss:.6f})")
         else:
             patience_counter += 1
             save_checkpoint(run_dir, state, is_best=False, tag="last")
@@ -496,7 +616,7 @@ def main():
         pickle.dump({"train": train_losses, "val": val_losses}, f)
 
     # -----------------------
-    # Test evaluation
+    # Test-set evaluation
     # -----------------------
     best_ckpt = try_load_checkpoint(run_dir, tag="best") or try_load_checkpoint(run_dir, tag="last")
     if best_ckpt is not None:
@@ -509,18 +629,27 @@ def main():
         for batch in test_loader:
             batch = move_to_device(batch, device)
             out, eps_imag, eps_real = model(batch)
-            all_preds.append(out.cpu())
+            all_preds.append(transform.decode(out).cpu())
             all_targets.append(batch["labels"].cpu())
 
-    preds   = torch.cat(all_preds,   dim=0).numpy()
-    targets = torch.cat(all_targets, dim=0).numpy()
+    preds   = torch.cat(all_preds,   dim=0).numpy()   # [N_test, 4002]
+    targets = torch.cat(all_targets, dim=0).numpy()   # [N_test, 4002]
+
     test_mse = float(np.mean((preds - targets) ** 2))
     test_mae = float(np.mean(np.abs(preds - targets)))
     print(f"\nTest MSE: {test_mse:.6f} | Test MAE: {test_mae:.6f}")
 
     with open(test_results_path, "wb") as f:
-        pickle.dump({"predictions": preds, "targets": targets,
-                     "test_mse": test_mse, "test_mae": test_mae}, f)
+        pickle.dump(
+            {
+                "predictions":    preds,
+                "targets":        targets,
+                "test_mse":       test_mse,
+                "test_mae":       test_mae,
+                "transform_state": transform.state_dict(),
+            },
+            f,
+        )
 
     if use_wandb and WANDB_AVAILABLE and wandb.run is not None:
         wandb.log({"test_mse": test_mse, "test_mae": test_mae})

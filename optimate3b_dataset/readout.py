@@ -10,12 +10,12 @@ class DielectricReadout(nn.Module):
     Output MLP:
         out  = mlp_out(h_G)                          [G, 4002]
     Split:
-        eps_imag = softplus( out[:, :2001] )
+        eps_imag = out[:, :2001]
         eps_real = out[:, 2001:]
     Args:
-        d_node:     node feature dimension (= hidden_dim in OptiMate3B)
-        n_hidden:   hidden dim of output MLP (= spectra_dim in OptiMate3B)
-        depth:      number of n_hidden layers in output MLP (= depth in OptiMate3B)
+        d_node:     node feature dimension (F)
+        n_hidden:   hidden dim of output MLP (F_s)
+        depth:      number of n_hidden layers in output MLP (D)
         n_out:      total output size (4002 = 2 x 2001)
         L:          split point between imag and real (2001)
         plain_last: if True, no activation on the final layer of mlp_out.
@@ -83,6 +83,5 @@ class DielectricReadout(nn.Module):
         out = self.mlp_out(h_G)                                            # [G, 4002]
         eps_imag = out[:, :self.L]                                         # [G, 2001] 
         eps_real = out[:, self.L:]                                         # [G, 2001]
-        #out = torch.cat([eps_imag, eps_real], dim=-1)                      # [G, 4002]
 
         return out, eps_imag, eps_real
