@@ -10,7 +10,7 @@ split for a direct comparison.
 
 Usage
 -----
-    python eval_gotennet_gnnopt.py \
+    python evaluation.py \
         --checkpoint      models/gotenNet_re_last.pt \ 
         --data_file       ./data/absorption_mp_data.pkl \
         --baseline_model  ./models/model_eps1_240406.torch \ # eps1 for real, eps2 for imaginary

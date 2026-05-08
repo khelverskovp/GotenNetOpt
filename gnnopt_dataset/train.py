@@ -7,7 +7,7 @@ train/valid/test split, loss function, optimizer, and evaluation metrics.
 
 Usage
 -----
-    python train_gotennet_gnnopt.py \
+    python train.py \
         --data_file ./data/absorption_mp_data.pkl \
         --idx_dir   model \
         --target    eps1         # eps1 = real dielectric (default), eps2 = imaginary
